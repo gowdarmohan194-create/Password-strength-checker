@@ -16,6 +16,7 @@ Built to follow the project presentation (Mini Project Review 2: System Design a
 password-strength-checker/
 ├── app.py                      Flask application (routes, validation, model loading)
 ├── requirements.txt            Python dependencies
+├── .env.example                Local environment-variable template
 ├── README.md                   This file
 ├── ml/
 │   ├── feature_extraction.py   Feature extraction (used by BOTH training and Flask)
@@ -47,6 +48,7 @@ cd password-strength-checker
 python -m venv venv
 venv\Scripts\activate
 pip install -r requirements.txt
+Copy-Item .env.example .env
 ```
 
 **macOS / Linux**
@@ -55,19 +57,71 @@ cd password-strength-checker
 python3 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
+cp .env.example .env
 ```
+
+Edit `.env` with the Google OAuth values and a long random `FLASK_SECRET_KEY`.
+The `.env.example` contains the Client ID read from your local OAuth JSON;
+copy the `client_secret` value into `.env` locally. Keep the secret only in
+`.env` or your hosting provider's environment settings. Never commit the
+credentials JSON or `.env`.
 
 ---
 
 ## 3. Run the application
 
-The project already includes a generated dataset and a trained model, so you can start immediately:
+The project already includes a generated dataset and a trained model. Set
+`FLASK_SECRET_KEY`, `GOOGLE_CLIENT_ID`, and `GOOGLE_CLIENT_SECRET` before
+starting the app. You can use the `.env` file created above, or set the values
+directly in PowerShell:
 
-```bash
+```powershell
+$env:FLASK_SECRET_KEY = python -c "import secrets; print(secrets.token_urlsafe(48))"
+$env:GOOGLE_CLIENT_ID = "your-client-id.apps.googleusercontent.com"
+$env:GOOGLE_CLIENT_SECRET = "your-client-secret"
+$env:FLASK_HTTPS = "false"
 python app.py
 ```
 
 Open **http://127.0.0.1:5000** in your browser.
+
+### Install as an app
+
+The app includes a web manifest, an app icon, and a service worker. On
+Chrome or Edge, open the site over `localhost` or HTTPS and use **Install app**
+in the dashboard header when the browser offers installation. On iOS, use
+Safari's Share menu and choose **Add to Home Screen**. Static files and a
+generic offline page are cached; authenticated pages and password-check
+requests are never cached, so checking passwords still requires a connection.
+
+### Google OAuth setup
+
+The Flask backend is deployed separately from the Vercel frontend. The
+repository's `render.yaml` configures a Render web service named
+`password-strength-checker`; its Render backend URL is
+`https://password-strength-checker.onrender.com`. Google login uses the
+backend callback, never the Vercel domain. Render's `RENDER_EXTERNAL_URL` is
+used to construct the callback automatically; `GOOGLE_REDIRECT_URI` can
+optionally override it.
+
+In Google Cloud Console, add these **Authorized redirect URIs** to the Web
+OAuth client:
+
+```text
+http://127.0.0.1:5000/login/google/callback
+https://password-strength-checker.onrender.com/login/google/callback
+```
+
+The currently configured Vercel callback is not the Flask callback and should
+not be used for this backend flow. If Render shows a different service URL in
+its dashboard, use that URL instead. Add your Google account as a test user if
+the OAuth consent screen is still in testing mode.
+
+To test locally, start the app, visit **http://127.0.0.1:5000**, and select
+**Continue with Google**. After consent, you should arrive at the password
+checker dashboard. The session contains the Google subject, name, verified
+email, and (when available) HTTPS profile-picture URL; access tokens are not
+stored in the Flask session. Use **Log out** to clear the session.
 
 ### Login
 
@@ -76,13 +130,13 @@ The home page opens the login screen. Enter a name and use the demo password
 The dashboard and password-checking API require an authenticated session.
 
 For local development, the default credential is intentionally simple. You can
-override it with `PASSWORD_CHECKER_LOGIN_PASSWORD` and set a stable
-`PASSWORD_CHECKER_SECRET_KEY` before starting Flask. For example, in
-PowerShell:
+override it with `PASSWORD_CHECKER_LOGIN_PASSWORD`. `FLASK_SECRET_KEY` is the
+preferred Flask session-signing key; the older `PASSWORD_CHECKER_SECRET_KEY`
+is still accepted as a compatibility fallback. For example, in PowerShell:
 
 ```powershell
 $env:PASSWORD_CHECKER_LOGIN_PASSWORD = "your-local-password"
-$env:PASSWORD_CHECKER_SECRET_KEY = "a-long-random-secret"
+$env:FLASK_SECRET_KEY = "a-long-random-secret"
 python app.py
 ```
 
@@ -95,9 +149,14 @@ authentication system.
 The GitHub repository keeps this Flask app in the `password-strength-checker/`
 subdirectory. The repository-root `render.yaml` configures that as Render's
 Root Directory, pins Python to 3.11.11, installs `requirements.txt`, and starts
-the app with Gunicorn. Set the required `PASSWORD_CHECKER_LOGIN_PASSWORD` and
-`PASSWORD_CHECKER_SECRET_KEY` values in Render's environment settings when
-prompted by the Blueprint.
+the app with Gunicorn. Configure `FLASK_SECRET_KEY`, `GOOGLE_CLIENT_ID`, and
+`GOOGLE_CLIENT_SECRET` in Render's environment settings when prompted by the
+Blueprint. Also set `PASSWORD_CHECKER_LOGIN_PASSWORD` to a non-demo password.
+`FLASK_HTTPS=true` enables secure session cookies. Once deployed, confirm the
+service's public URL in Render and make sure its callback URI is listed in
+Google Cloud Console's Authorized redirect URIs. The currently configured
+Render hostname returned HTTP 502 during this implementation, so verify the
+service is healthy before testing OAuth.
 
 ### Re-train the models (optional)
 
@@ -166,6 +225,8 @@ Rows with broken CSV formatting are skipped, nulls and duplicates are removed, a
 |---|---|---|
 | GET | `/` | Login page when signed out; password checker dashboard when signed in |
 | GET / POST | `/login` | Sign in with a name and the configured demo password |
+| GET | `/login/google` | Start Google OpenID Connect sign-in |
+| GET | `/login/google/callback` | Verify Google sign-in and create a session |
 | GET | `/welcome` | Personalized welcome screen |
 | POST | `/logout` | End the current session |
 | POST | `/api/check` | Authenticated JSON body `{"password": "..."}` → category, class probability, suggestions, analysis |

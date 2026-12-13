@@ -15,10 +15,26 @@ import hmac
 import json
 import logging
 import os
+from datetime import timedelta
 from functools import wraps
+from urllib.parse import urlparse
+from dotenv import load_dotenv
+load_dotenv()
 
 import joblib
-from flask import Flask, jsonify, redirect, render_template, request, session, url_for
+from authlib.integrations.base_client.errors import OAuthError
+from authlib.integrations.flask_client import OAuth
+from dotenv import load_dotenv
+from flask import (
+    Flask,
+    jsonify,
+    redirect,
+    render_template,
+    request,
+    send_from_directory,
+    session,
+    url_for,
+)
 
 from ml.feature_extraction import (
     FEATURE_NAMES,
@@ -31,17 +47,39 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL_PATH = os.path.join(BASE_DIR, "models", "model.pkl")
 METRICS_PATH = os.path.join(BASE_DIR, "models", "metrics.json")
 
+load_dotenv(os.path.join(BASE_DIR, ".env"))
+
 MAX_PASSWORD_LENGTH = 128
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("PASSWORD_CHECKER_SECRET_KEY") or os.urandom(32)
+secret_key = (
+    os.environ.get("FLASK_SECRET_KEY")
+    or os.environ.get("PASSWORD_CHECKER_SECRET_KEY")
+)
+if os.environ.get("RENDER") and not secret_key:
+    raise RuntimeError("FLASK_SECRET_KEY must be configured on Render.")
+app.secret_key = secret_key or os.urandom(32)
 LOGIN_PASSWORD = os.environ.get("PASSWORD_CHECKER_LOGIN_PASSWORD", "Admin@123")
 app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=os.environ.get("FLASK_HTTPS", "").lower() == "true",
+    PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
+    GOOGLE_CLIENT_ID=os.environ.get("GOOGLE_CLIENT_ID"),
+    GOOGLE_CLIENT_SECRET=os.environ.get("GOOGLE_CLIENT_SECRET"),
+    GOOGLE_REDIRECT_URI=os.environ.get("GOOGLE_REDIRECT_URI"),
+    RENDER_EXTERNAL_URL=os.environ.get("RENDER_EXTERNAL_URL"),
 )
 app.config["MAX_CONTENT_LENGTH"] = 4 * 1024  # request bodies above 4 KB are rejected
+
+oauth = OAuth(app)
+google = oauth.register(
+    name="google",
+    server_metadata_url="https://accounts.google.com/.well-known/openid-configuration",
+    client_id=app.config["GOOGLE_CLIENT_ID"],
+    client_secret=app.config["GOOGLE_CLIENT_SECRET"],
+    client_kwargs={"scope": "openid email profile"},
+)
 
 # Werkzeug logs only the request line ("POST /api/check ..."), never the body.
 # We keep it at INFO and never log anything derived from the password ourselves.
@@ -100,6 +138,34 @@ def add_headers(resp):
     return resp
 
 
+@app.get("/service-worker.js")
+def service_worker():
+    response = send_from_directory(
+        os.path.join(BASE_DIR, "static", "js"),
+        "service-worker.js",
+        mimetype="application/javascript",
+    )
+    response.headers["Cache-Control"] = "no-cache"
+    response.headers["Service-Worker-Allowed"] = "/"
+    return response
+
+
+def google_callback_uri():
+    if app.config["GOOGLE_REDIRECT_URI"]:
+        return app.config["GOOGLE_REDIRECT_URI"]
+    callback_path = url_for("google_callback")
+    if app.config["RENDER_EXTERNAL_URL"]:
+        return app.config["RENDER_EXTERNAL_URL"].rstrip("/") + callback_path
+    scheme = "https" if app.config["SESSION_COOKIE_SECURE"] else "http"
+    return url_for("google_callback", _external=True, _scheme=scheme)
+
+
+def google_login_error(message, status):
+    return render_template(
+        "login.html", error_message=message, name=""
+    ), status
+
+
 # ------------------------------------------------------------------- routes
 @app.get("/")
 def index():
@@ -125,9 +191,64 @@ def login():
         else:
             session.clear()
             session["user_name"] = name
+            session.permanent = True
             return redirect(url_for("welcome"))
 
     return render_template("login.html", error_message=error_message, name=name)
+
+
+@app.get("/login/google")
+def login_google():
+    if not app.config["GOOGLE_CLIENT_ID"] or not app.config["GOOGLE_CLIENT_SECRET"]:
+        return google_login_error(
+            "Google sign-in is not configured on this server.", 503
+        )
+    try:
+        return google.authorize_redirect(google_callback_uri())
+    except OAuthError:
+        return google_login_error(
+            "Google sign-in could not be started. Please try again.", 502
+        )
+
+
+@app.get("/login/google/callback")
+def google_callback():
+    if not app.config["GOOGLE_CLIENT_ID"] or not app.config["GOOGLE_CLIENT_SECRET"]:
+        return google_login_error(
+            "Google sign-in is not configured on this server.", 503
+        )
+    try:
+        token = google.authorize_access_token()
+    except OAuthError:
+        return google_login_error(
+            "Google sign-in was not completed. Please try again.", 400
+        )
+
+    userinfo = token.get("userinfo") if isinstance(token, dict) else None
+    if (
+        not isinstance(userinfo, dict)
+        or not isinstance(userinfo.get("sub"), str)
+        or not userinfo["sub"]
+        or not isinstance(userinfo.get("email"), str)
+        or not userinfo["email"]
+        or userinfo.get("email_verified") is not True
+    ):
+        return google_login_error(
+            "Google did not provide a verified account. Please try again.", 400
+        )
+
+    email = userinfo["email"]
+    name = userinfo.get("name")
+    picture = userinfo.get("picture")
+    session.clear()
+    session["user_id"] = userinfo["sub"]
+    session["user_name"] = name.strip() if isinstance(name, str) and name.strip() else email
+    session["user_email"] = email
+    if isinstance(picture, str) and urlparse(picture).scheme == "https":
+        session["user_picture"] = picture
+    session["auth_provider"] = "google"
+    session.permanent = True
+    return redirect(url_for("index"))
 
 
 @app.get("/welcome")

@@ -1,10 +1,12 @@
 """Phase 2 - Integration testing: Flask routes trigger ML predictions (200 OK)."""
+import json
 import os
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from app import app, BUNDLE  # noqa: E402
+from app import app, BUNDLE, google  # noqa: E402
 
 
 @unittest.skipIf(BUNDLE is None, "model.pkl missing - run python ml/train_model.py first")
@@ -86,6 +88,105 @@ class TestAuthentication(unittest.TestCase):
         response = self.client.get("/")
         self.assertEqual(response.status_code, 200)
         self.assertIn(b"Welcome back", response.data)
+        self.assertIn(b"Continue with Google", response.data)
+
+    def test_pwa_manifest_icons_and_root_service_worker(self):
+        manifest_response = self.client.get("/static/manifest.webmanifest")
+        self.assertEqual(manifest_response.status_code, 200)
+        manifest = json.loads(manifest_response.get_data(as_text=True))
+        manifest_response.close()
+        self.assertEqual(manifest["display"], "standalone")
+        for icon in manifest["icons"]:
+            icon_response = self.client.get(icon["src"])
+            self.assertEqual(icon_response.status_code, 200)
+            self.assertEqual(icon_response.mimetype, "image/svg+xml")
+            icon_response.close()
+
+        worker_response = self.client.get("/service-worker.js")
+        self.assertEqual(worker_response.status_code, 200)
+        self.assertEqual(worker_response.headers["Service-Worker-Allowed"], "/")
+        self.assertIn(b"/static/offline.html", worker_response.data)
+        worker_response.close()
+
+    def test_google_sign_in_requires_credentials(self):
+        with patch.dict(app.config, {
+            "GOOGLE_CLIENT_ID": None,
+            "GOOGLE_CLIENT_SECRET": None,
+        }):
+            response = self.client.get("/login/google")
+        self.assertEqual(response.status_code, 503)
+        self.assertIn(b"Google sign-in is not configured", response.data)
+
+    def test_google_login_uses_render_backend_callback(self):
+        with patch.dict(app.config, {
+            "GOOGLE_CLIENT_ID": "test-client-id",
+            "GOOGLE_CLIENT_SECRET": "test-client-secret",
+            "GOOGLE_REDIRECT_URI": None,
+            "RENDER_EXTERNAL_URL": "https://password-strength-checker.onrender.com",
+        }):
+            with patch.object(
+                google,
+                "authorize_redirect",
+                return_value=app.response_class("", status=302),
+            ) as authorize_redirect:
+                response = self.client.get("/login/google")
+
+        self.assertEqual(response.status_code, 302)
+        authorize_redirect.assert_called_once_with(
+            "https://password-strength-checker.onrender.com/login/google/callback"
+        )
+
+    def test_google_login_uses_local_backend_callback(self):
+        with patch.dict(app.config, {
+            "GOOGLE_CLIENT_ID": "test-client-id",
+            "GOOGLE_CLIENT_SECRET": "test-client-secret",
+            "GOOGLE_REDIRECT_URI": None,
+            "RENDER_EXTERNAL_URL": None,
+            "SESSION_COOKIE_SECURE": False,
+        }):
+            with patch.object(
+                google,
+                "authorize_redirect",
+                return_value=app.response_class("", status=302),
+            ) as authorize_redirect:
+                response = self.client.get(
+                    "/login/google", base_url="http://127.0.0.1:5000"
+                )
+
+        self.assertEqual(response.status_code, 302)
+        authorize_redirect.assert_called_once_with(
+            "http://127.0.0.1:5000/login/google/callback"
+        )
+
+    def test_google_callback_stores_profile_and_redirects_to_dashboard(self):
+        userinfo = {
+            "sub": "google-user-123",
+            "name": "Google User",
+            "email": "google@example.com",
+            "email_verified": True,
+            "picture": "https://example.com/avatar.png",
+        }
+        with patch.dict(app.config, {
+            "GOOGLE_CLIENT_ID": "test-client-id",
+            "GOOGLE_CLIENT_SECRET": "test-client-secret",
+        }):
+            with patch.object(
+                google, "authorize_access_token", return_value={"userinfo": userinfo}
+            ):
+                response = self.client.get("/login/google/callback")
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.headers["Location"], "/")
+        with self.client.session_transaction() as browser_session:
+            self.assertEqual(browser_session["user_id"], "google-user-123")
+            self.assertEqual(browser_session["user_name"], "Google User")
+            self.assertEqual(browser_session["user_email"], "google@example.com")
+            self.assertEqual(browser_session["user_picture"], "https://example.com/avatar.png")
+            self.assertTrue(browser_session.permanent)
+
+        dashboard = self.client.get("/")
+        self.assertIn(b"Google User / WORKSPACE", dashboard.data)
+        self.assertIn(b"google@example.com", dashboard.data)
 
     def test_login_rejects_incorrect_password(self):
         response = self.client.post(
@@ -110,7 +211,10 @@ class TestAuthentication(unittest.TestCase):
         self.assertIn(b"Welcome, Mohan!", welcome.data)
         dashboard = self.client.get("/")
         self.assertIn(b"Welcome, Mohan / WORKSPACE", dashboard.data)
+        self.assertIn(b'id="install-app"', dashboard.data)
         self.assertEqual(self.client.post("/logout").status_code, 302)
+        with self.client.session_transaction() as browser_session:
+            self.assertNotIn("user_name", browser_session)
         self.assertIn(b"Welcome back", self.client.get("/").data)
 
     def test_password_api_requires_login(self):
